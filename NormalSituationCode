@@ -1,1 +1,199 @@
+#include <DHT.h>
+#include <Servo.h>
 
+// --- PIN ASSIGNMENTS ---
+int echoPin     = 6;
+int trigPin     = 4;
+int irSensor    = 2; 
+int button      = 3;  
+int microSwitch = 7; 
+int buzzer      = 10;
+int dhtPin      = 8; 
+int servoPin    = 9; 
+
+// LEDs on Analog Pins 
+int foodGreen   = A0; 
+int foodYellow  = A1; 
+int foodRed     = A2;  
+int petGreen    = A3; 
+int petRed      = A4; 
+
+// --- MELODY SETTINGS ---
+float A  = 880.00; float C  = 523.25; float F  = 698.46;
+float Bb = 466.16; float Db = 554.37; float G  = 783.99;
+float melody[] = { A, C, F, C, A, C, F, C, A, C, F, C, Bb, Db, F, G };
+
+#define DHTTYPE DHT11
+DHT dht(dhtPin, DHTTYPE);
+Servo foodServo;
+
+int systemOn = 0;    
+int currentZone = 0; 
+long currentDistance = 0; 
+float currentTemp = 0.0; 
+float currentHum = 0.0;
+unsigned long lastPetTrigger = 0; 
+bool spoilageRisk = false; 
+
+void setup() {
+  Serial.begin(9600); 
+  dht.begin(); 
+  foodServo.attach(servoPin);
+  foodServo.write(0); 
+  
+  pinMode(trigPin, OUTPUT); 
+  pinMode(echoPin, INPUT);
+  pinMode(irSensor, INPUT); 
+  pinMode(button, INPUT_PULLUP);
+  pinMode(microSwitch, INPUT_PULLUP); 
+  
+  pinMode(foodGreen, OUTPUT); 
+  pinMode(foodYellow, OUTPUT); 
+  pinMode(foodRed, OUTPUT);
+  pinMode(petGreen, OUTPUT);  
+  pinMode(petRed, OUTPUT);
+  pinMode(buzzer, OUTPUT);
+
+  digitalWrite(buzzer, LOW);
+  tone(buzzer, 1000, 200); 
+  delay(200);
+  
+  // Initialize LEDs to OFF
+  digitalWrite(foodGreen, LOW); digitalWrite(foodYellow, LOW); digitalWrite(foodRed, LOW);
+  digitalWrite(petGreen, LOW);  digitalWrite(petRed, LOW);
+  
+  Serial.println("\n========================================");
+  Serial.println("   SMART FEEDER: SERIAL CONTROL READY   ");
+  Serial.println(" Commands: [O] Feed, [S] Status, [P] Power ");
+  Serial.println("========================================\n");
+}
+
+// --- AUDIO FUNCTIONS ---
+void playSong() {
+  for (int i = 0; i < sizeof(melody) / sizeof(melody[0]); i++) {
+    tone(buzzer, melody[i]); delay(300); noTone(buzzer);
+    int pause = ((i + 1) % 4 == 0 && i < 11) ? 300 : 50; delay(pause);
+  }
+}
+
+void playFullTone() { tone(buzzer, 1046); delay(150); noTone(buzzer); delay(50); tone(buzzer, 1318); delay(200); noTone(buzzer); }
+void playMediumTone() { tone(buzzer, 784); delay(150); noTone(buzzer); delay(50); tone(buzzer, 784); delay(150); noTone(buzzer); }
+void playEmptyTone() { tone(buzzer, 349); delay(300); noTone(buzzer); delay(50); tone(buzzer, 261); delay(400); noTone(buzzer); }
+
+// --- HELPER: PRINT STATUS ---
+void printFullStatus() {
+  String foodStatus = (currentDistance > 10) ? "LOW" : (currentDistance >= 5 ? "MEDIUM" : "FULL");
+  Serial.println("\n--- CURRENT SYSTEM STATUS ---");
+  Serial.print("Power     : "); Serial.println(systemOn ? "ON" : "OFF");
+  Serial.print("Temp/Hum  : "); Serial.print(currentTemp, 1); Serial.print("C / "); Serial.print(currentHum, 1); Serial.println("%");
+  Serial.print("Food Level: "); Serial.print(foodStatus); Serial.print(" ("); Serial.print(currentDistance); Serial.println("cm)");
+  Serial.print("Spoilage  : "); Serial.println(spoilageRisk ? "!!! RISK !!!" : "Safe");
+  Serial.println("-----------------------------\n");
+}
+
+void togglePower() {
+  if (systemOn == 1) {
+      Serial.println("\n=== SYSTEM SHUTTING DOWN ===");
+      systemOn = 0; currentZone = 0; foodServo.write(0);
+      digitalWrite(foodGreen, LOW); digitalWrite(foodYellow, LOW); digitalWrite(foodRed, LOW);
+      digitalWrite(petGreen, LOW);  digitalWrite(petRed, LOW);
+    } 
+    else {
+      Serial.println("\n=== SYSTEM POWERING UP ===");
+      systemOn = 1;
+      for(int i=0; i<3; i++){ digitalWrite(foodGreen, HIGH); tone(buzzer, 800); delay(150); noTone(buzzer); digitalWrite(foodGreen, LOW); delay(150); }
+    }
+}
+
+void loop() {
+  // Physical Button Handling
+  if (digitalRead(button) == LOW) {
+    delay(100); 
+    togglePower();
+    while(digitalRead(button) == LOW); 
+  }
+
+  // --- SERIAL COMMAND PARSER ---
+  bool manualOverwrite = false;
+  if (Serial.available() > 0) {
+    char cmd = Serial.read();
+    
+    // Command Logic
+    if (cmd == 'O' || cmd == 'o') { 
+      if (systemOn) manualOverwrite = true; 
+      else Serial.println("Error: System is OFF. Turn on first.");
+    }
+    else if (cmd == 'S' || cmd == 's') {
+      printFullStatus();
+    }
+    else if (cmd == 'P' || cmd == 'p') {
+      togglePower();
+    }
+  }
+
+  if (systemOn == 1) {
+    // DHT Sensor Update
+    static unsigned long lastDHTCheck = 0;
+    if (millis() - lastDHTCheck > 2000) {
+      float h = dht.readHumidity(); float t = dht.readTemperature();
+      if (!isnan(h) && !isnan(t)) {
+        currentHum = h; currentTemp = t;
+        spoilageRisk = (t > 30.0 || h > 95.0);
+      }
+      lastDHTCheck = millis();
+    }
+
+    // --- DISPENSING ENGINE ---
+    bool petDetected = (digitalRead(irSensor) == LOW && digitalRead(microSwitch) == LOW && (millis() - lastPetTrigger > 10000));
+    
+    if (petDetected || manualOverwrite) {
+        String foodStatus = (currentDistance > 10) ? "LOW" : (currentDistance >= 5 ? "MEDIUM" : "FULL");
+        
+        Serial.println("\n==============================");
+        Serial.println(manualOverwrite ? "   [!] MANUAL OVERWRITE" : "   [!] PET TRIGGERED");
+        Serial.println("==============================");
+        Serial.print(" TEMP/HUM : "); Serial.print(currentTemp, 1); Serial.print("C / "); Serial.print(currentHum, 1); Serial.println("%");
+        Serial.print(" INVENTORY: "); Serial.println(foodStatus);
+        Serial.println("==============================\n");
+
+        digitalWrite(petRed, LOW); digitalWrite(petGreen, HIGH); 
+        foodServo.write(90); delay(300); foodServo.write(0);   
+        playSong();           
+        lastPetTrigger = millis(); 
+    } 
+
+    // Pet Indicator LED Logic
+    if (lastPetTrigger != 0 && (millis() - lastPetTrigger < 10000)) {
+      digitalWrite(petGreen, HIGH); digitalWrite(petRed, LOW);
+    } else {
+      digitalWrite(petGreen, LOW); digitalWrite(petRed, HIGH); 
+    }
+
+    // --- FOOD LEVEL MONITORING ---
+    static unsigned long lastFoodCheck = 0;
+    if (millis() - lastFoodCheck > 1000) {
+      long totalDistance = 0; int validReadings = 0;
+      for(int i = 0; i < 3; i++) {
+        digitalWrite(trigPin, LOW); delayMicroseconds(2); digitalWrite(trigPin, HIGH); delayMicroseconds(10); digitalWrite(trigPin, LOW);
+        long duration = pulseIn(echoPin, HIGH, 30000); 
+        if (duration > 0) { totalDistance += (duration/2) / 29.1; validReadings++; }
+        delay(10); 
+      }
+      currentDistance = (validReadings > 0) ? (totalDistance / validReadings) : 99;
+
+      if (currentDistance > 12) { 
+        digitalWrite(foodRed, HIGH); digitalWrite(foodGreen, LOW); digitalWrite(foodYellow, LOW);
+        if (currentZone != 3) { Serial.println("-> ALERT: [ FOOD LOW ]"); playEmptyTone(); currentZone = 3; }
+      } 
+      else if (currentDistance >= 5) { 
+        digitalWrite(foodYellow, HIGH); digitalWrite(foodRed, LOW); digitalWrite(foodGreen, LOW);
+        if (currentZone != 2) { Serial.println("-> ALERT: [ FOOD MEDIUM ]"); playMediumTone(); currentZone = 2; }
+      } 
+      else {
+        digitalWrite(foodGreen, HIGH); digitalWrite(foodRed, LOW); digitalWrite(foodYellow, LOW);
+        if (currentZone != 1) { Serial.println("-> ALERT: [ FOOD FULL ]"); playFullTone(); currentZone = 1; }
+      }
+      lastFoodCheck = millis();
+    }
+  }
+}
